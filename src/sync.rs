@@ -456,8 +456,42 @@ struct Incoming {
 /// 업데이트 교체 중(freeze)이라 적용을 미룬 변경 — 교체가 취소되면(풀리면) 받은 순서대로 적용
 static HELD: Mutex<Vec<Vec<Incoming>>> = Mutex::new(Vec::new());
 
-/// 받은 items — 더 최근 것만 반영. 반환 = 반영한 것 (호스트는 다른 PC 로 다시 보냄)
+/// 받은 변경 처리(비교 · 적용 · rev 기록 · 보류 · 중계) · 보류분 다시 적용 · freeze 켜고 끄기를 한 줄로 세우는 잠금.
+/// 연결마다 스레드가 따로 받으므로 이게 없으면 ① 거절된 변경이 freeze 가 풀려 큐를 비운 **뒤에** 큐에 들어가
+/// 다음 freeze/해제까지 묶이거나 ② 보류분 재적용과 새 수신이 엇갈려 옛 값 · 옛 rev 가 새 것을 덮음
+static APPLY: Mutex<()> = Mutex::new(());
+
+fn apply_gate() -> std::sync::MutexGuard<'static, ()> {
+    APPLY.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// 테스트 전용 멈춤 지점 — 지정한 스레드가 그 지점에 오면 한 번 부름 (경쟁 순서를 결정적으로 재현)
+#[cfg(test)]
+pub(crate) type TestPause = (std::thread::ThreadId, &'static str, Box<dyn FnOnce() + Send>);
+#[cfg(test)]
+pub(crate) static TEST_PAUSE: Mutex<Vec<TestPause>> = Mutex::new(Vec::new());
+#[cfg(test)]
+fn test_point(name: &str) {
+    let me = std::thread::current().id();
+    let f = {
+        let mut g = TEST_PAUSE.lock().unwrap_or_else(|e| e.into_inner());
+        g.iter().position(|x| x.0 == me && x.1 == name).map(|i| g.remove(i).2)
+    };
+    if let Some(f) = f {
+        f();
+    }
+}
+#[cfg(not(test))]
+#[inline(always)]
+fn test_point(_: &str) {}
+
+/// 받은 items — 더 최근 것만 반영. 반환 = 반영한 것
 pub(crate) fn on_items(core: &Core, msg: &Value) -> Vec<(String, i64, Option<Value>)> {
+    receive(core, msg, None)
+}
+
+/// on_items + relay = Some(보낸 연결) 이면 반영한 것을 다른 참여 PC 들에게 (호스트) — 적용한 순서 그대로 중계되게 잠금 안에서
+fn receive(core: &Core, msg: &Value, relay: Option<u64>) -> Vec<(String, i64, Option<Value>)> {
     let offset = now_ms() - msg["now"].as_i64().unwrap_or_else(now_ms);
     let conv = |r: i64| if r >= REAL_MS { r + offset } else { r };
     let Some(map) = msg["items"].as_object() else { return vec![] };
@@ -473,11 +507,18 @@ pub(crate) fn on_items(core: &Core, msg: &Value) -> Vec<(String, i64, Option<Val
             Incoming { k: k.clone(), rev: conv(e["r"].as_i64().unwrap_or(0)), v, snap }
         })
         .collect();
+    let _g = apply_gate();
     match apply_incoming(core, &list) {
-        Some(acc) => acc,
+        Some(acc) => {
+            if let Some(cid) = relay.filter(|_| !acc.is_empty()) {
+                send_all(&items_msg(&acc, false), Some(cid));
+            }
+            acc
+        }
         None => {
             // 교체 중이라 거절됨 — rev 를 소비하지 않고(받은 것으로 치지 않음 · 중계 안 함) 보류
             log(format!("sync: {} change(s) from other PC held until update finishes", list.len()));
+            test_point("before_hold");
             HELD.lock().unwrap().push(list);
             vec![]
         }
@@ -518,6 +559,7 @@ fn apply_incoming(core: &Core, list: &[Incoming]) -> Option<Vec<(String, i64, Op
             accepted.push((e.k.clone(), e.rev, e.v.clone()));
         }
     }
+    test_point("compared");
     let mut failed: Vec<String> = Vec::new();
     if !data_items.is_empty() || !runs.is_empty() {
         // 못 읽은 항목(failed)은 받은 것으로 치지 않음 (다음 연결 때 다시)
@@ -552,8 +594,23 @@ pub(crate) fn local_rev(k: &str) -> i64 {
     with_store(|s| s.revs.get(k).copied().unwrap_or(0))
 }
 
-/// 업데이트 교체가 취소돼 변경을 다시 받을 수 있을 때 (Core::freeze(false)) — 보류했던 다른 PC 변경 적용 · 중계
-pub fn release_held(core: &Core) {
+#[cfg(test)]
+pub(crate) fn held_len() -> usize {
+    HELD.lock().unwrap().len()
+}
+
+/// Core::freeze 전용 — freeze 상태 바꾸기(`set`)를 받은 변경 처리와 같은 잠금 안에서.
+/// 풀 때(on = false)는 그 잠금을 쥔 채 보류분을 받은 순서대로 적용 · 중계 → 그동안 새로 온 변경은 그 뒤에 처리됨
+pub(crate) fn switch_freeze(core: &Core, on: bool, set: impl FnOnce()) {
+    let _g = apply_gate();
+    set();
+    if !on {
+        release_held(core);
+    }
+}
+
+/// 업데이트 교체가 취소돼 변경을 다시 받을 수 있을 때 — 보류했던 다른 PC 변경 적용 · 중계 (apply_gate 를 쥔 채로만)
+fn release_held(core: &Core) {
     let held: Vec<Vec<Incoming>> = std::mem::take(&mut *HELD.lock().unwrap());
     if held.is_empty() {
         return;
@@ -569,7 +626,7 @@ pub fn release_held(core: &Core) {
                     send_all(&items_msg(&acc, false), None);
                 }
             }
-            None => HELD.lock().unwrap().push(list), // 다시 막힘 — 다음 해제 때
+            None => HELD.lock().unwrap().push(list), // 다시 막힘 — 다음 해제 때 (잠금 안이라 실제로는 안 생김)
         }
     }
     log(format!("sync: applied {n} held change(s) after update was cancelled"));
@@ -1307,11 +1364,8 @@ fn conn(core: &Core, st: TcpStream, addr: String, s: &SyncSettings, host: bool, 
                     }
                     let _ = tx.send(items_msg(&full_list(core), true));
                 } else {
-                    let acc = on_items(core, &m);
-                    // 호스트 = 다른 참여 PC 들에게도 전달
-                    if host && !acc.is_empty() {
-                        send_all(&items_msg(&acc, false), Some(cid));
-                    }
+                    // 호스트 = 반영한 것을 다른 참여 PC 들에게도 전달
+                    receive(core, &m, host.then_some(cid));
                 }
             }
             Some("off") => {

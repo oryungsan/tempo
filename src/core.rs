@@ -211,14 +211,15 @@ impl Core {
     // ── 데이터 ─────────────────────────────────────────────
 
     /// 업데이트 교체 시작 · 실패로 풀기 (update.rs 만)
+    /// 받은 다른 PC 변경 처리와 같은 잠금 안에서 바꿈 — 처리 도중 상태가 바뀌어 보류 큐에 늦게 남거나,
+    /// 보류분 재적용과 새 수신이 엇갈리지 않게. 풀면(교체 취소) 그사이 보류한 변경을 이어서 적용
     pub fn freeze(&self, on: bool) {
-        self.frozen.store(on, Ordering::SeqCst);
-        if on {
-            log("update: freezing changes for handover");
-        } else {
-            // 교체 취소 — 그사이 보류한 다른 PC 변경을 이제 적용
-            crate::sync::release_held(self);
-        }
+        crate::sync::switch_freeze(self, on, || {
+            self.frozen.store(on, Ordering::SeqCst);
+            if on {
+                log("update: freezing changes for handover");
+            }
+        });
     }
 
     /// 교체 중이면 true + 기록 (그 변경은 버림 — PC 연동 변경은 다시 연결할 때 상대가 다시 보냄)
@@ -1668,6 +1669,103 @@ mod bed_tests {
         assert!(rev_after < now + 5000, "거절된 변경의 rev 는 기록되지 않음");
         core.freeze(false);
         assert_eq!(name(&core), "교체 중 변경");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// 테스트용: 타이머 하나 이름을 바꾼 원격 items 메시지 (rev = 지금 + bump)
+    fn renamed_msg(t: &TimerDef, name: &str, bump: i64) -> serde_json::Value {
+        let mut t2 = t.clone();
+        t2.name = name.into();
+        let key = format!("t:{}", t.id);
+        let val = crate::sync::items(&Data { timers: vec![t2], ..Data::seed() })[&key].clone();
+        let now = crate::sync::now_ms();
+        serde_json::json!({ "t": "items", "now": now, "items": { key: { "r": now + bump, "v": val } } })
+    }
+
+    /// 다른 스레드에서 `name` 지점에 멈춘 동안 `during` 을 별도 스레드로 돌려, 최대 `wait` 동안 끝나는지 봄 → 끝났으면 true
+    fn pause_and_race<'s>(
+        s: &'s std::thread::Scope<'s, '_>,
+        name: &'static str,
+        paused: impl FnOnce() + Send + 's,
+        during: impl FnOnce() + Send + 's,
+    ) -> bool {
+        use std::sync::mpsc::channel;
+        use std::time::Duration;
+        let (reached_tx, reached_rx) = channel::<()>();
+        let (go_tx, go_rx) = channel::<()>();
+        let a = s.spawn(move || {
+            crate::sync::TEST_PAUSE.lock().unwrap().push((
+                std::thread::current().id(),
+                name,
+                Box::new(move || {
+                    reached_tx.send(()).unwrap();
+                    let _ = go_rx.recv_timeout(Duration::from_secs(10));
+                }),
+            ));
+            paused();
+        });
+        reached_rx.recv_timeout(Duration::from_secs(10)).expect("멈춤 지점에 와야 함");
+        let (done_tx, done_rx) = channel::<()>();
+        let b = s.spawn(move || {
+            during();
+            let _ = done_tx.send(());
+        });
+        // 직렬화돼 있으면 `during` 은 멈춘 쪽이 끝날 때까지 기다림 → 여기선 못 끝남
+        let raced = done_rx.recv_timeout(Duration::from_millis(400)).is_ok();
+        go_tx.send(()).unwrap();
+        a.join().unwrap();
+        b.join().unwrap();
+        raced
+    }
+
+    #[test]
+    fn late_hold_after_unfreeze_is_not_stranded() {
+        // freeze 중 거절된 원격 변경을 보류 큐에 넣기 직전, 그사이 freeze 가 풀려 큐를 이미 비웠다면
+        // 그 변경은 다음 freeze/해제까지 큐에 남아 적용 · 중계가 안 됨 → 큐 넣기 · freeze 확인 · 해제를 한 줄로
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("tempo-freeze-late-{}", std::process::id()));
+        std::env::set_var("TEMPO_DIR", &dir);
+        let t = TimerDef::simple("원격", 60, "#5B8DEF");
+        let id = t.id;
+        let core = Core::new(Data { timers: vec![t.clone()], ..Data::seed() }, (0.0, 0.0, 1920.0, 1080.0), (0.0, 0.0, 1920.0, 1080.0));
+        let name = |c: &Core| c.data().timers.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap();
+        let msg = renamed_msg(&t, "늦게 온 변경", 1000);
+        core.freeze(true);
+        std::thread::scope(|s| {
+            let c = &core;
+            let m = &msg;
+            pause_and_race(s, "before_hold", move || { let _ = crate::sync::on_items(c, m); }, move || c.freeze(false));
+        });
+        assert_eq!(name(&core), "늦게 온 변경", "해제 뒤 늦게 보류된 변경도 바로 적용돼야 함");
+        assert_eq!(crate::sync::held_len(), 0, "보류 큐에 남으면 안 됨");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn held_replay_and_new_receive_are_serialized() {
+        // freeze 해제 때 보류분(옛 값)을 다시 적용하는 사이 새 원격 변경(새 값)이 동시에 처리되면,
+        // 옛 값이 새 값을 덮고 rev 도 옛 것으로 되돌아갈 수 있음 → 보류분 재적용 · 신규 수신을 한 줄로
+        let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let dir = std::env::temp_dir().join(format!("tempo-freeze-replay-{}", std::process::id()));
+        std::env::set_var("TEMPO_DIR", &dir);
+        let t = TimerDef::simple("원격", 60, "#5B8DEF");
+        let id = t.id;
+        let key = format!("t:{id}");
+        let core = Core::new(Data { timers: vec![t.clone()], ..Data::seed() }, (0.0, 0.0, 1920.0, 1080.0), (0.0, 0.0, 1920.0, 1080.0));
+        let name = |c: &Core| c.data().timers.iter().find(|x| x.id == id).map(|x| x.name.clone()).unwrap();
+        let old = renamed_msg(&t, "보류된 옛 값", 1000);
+        let new = renamed_msg(&t, "새로 온 값", 60_000);
+        core.freeze(true);
+        assert!(crate::sync::on_items(&core, &old).is_empty(), "freeze 중 = 보류");
+        std::thread::scope(|s| {
+            let c = &core;
+            let n = &new;
+            pause_and_race(s, "compared", move || c.freeze(false), move || { let _ = crate::sync::on_items(c, n); });
+        });
+        assert_eq!(name(&core), "새로 온 값", "더 최근 변경이 이겨야 함");
+        let new_rev = new["items"][&key]["r"].as_i64().unwrap();
+        assert!(crate::sync::local_rev(&key) >= new_rev - 5_000, "rev 가 옛 값으로 되돌아가면 안 됨");
+        assert_eq!(crate::sync::held_len(), 0);
         let _ = std::fs::remove_dir_all(&dir);
     }
 
